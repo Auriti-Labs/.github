@@ -1,0 +1,44 @@
+# Rebuilds the profile cards (assets/*.svg) once a day.
+# The score card is a live audit of geoready.dev run with the latest engine release;
+# the project card reads stars, forks and releases from the GitHub API.
+name: Refresh profile cards
+
+on:
+  schedule:
+    - cron: "17 5 * * *"   # off the hour on purpose: scheduled runs at :00 are the most delayed
+  workflow_dispatch:
+
+permissions:
+  contents: write           # only to commit the regenerated SVGs
+
+concurrency:
+  group: refresh-profile
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # Actions are pinned to full commit SHAs (version in the comment).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install the engine
+        run: pip install --quiet geo-optimizer-skill
+      - name: Build the cards
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python scripts/build_assets.py
+      - name: Commit when something changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add assets
+          if git diff --cached --quiet; then
+            echo "No change."
+          else
+            git commit -m "chore(profile): refresh cards"
+            git push
+          fi
