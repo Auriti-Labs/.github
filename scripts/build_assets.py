@@ -8,7 +8,7 @@ Three cards are written to ``assets/``:
                     geoready.dev, run with the open-source engine
                     (``geo audit --format json``).
 * ``project-*.svg`` stats, star history and latest releases of
-                    Auriti-Labs/geo-optimizer-skill, read from the GitHub API.
+                    Auriti-Labs/geo-optimizer-skill (GitHub API plus data/stars-monthly.json).
 
 Standard library only. If a data source fails, the matching card is left as it
 was and a workflow warning is printed, so a bad day never publishes a broken
@@ -30,6 +30,7 @@ import os
 import shutil
 import subprocess
 import sys
+import urllib.error
 import urllib.request
 from importlib import metadata
 from pathlib import Path
@@ -249,12 +250,45 @@ def gh_get(path: str, accept: str = "application/vnd.github+json"):
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
     if token:
         req.add_header("Authorization", f"Bearer {token}")
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return json.load(r)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as exc:                     # name the failing call in the warning
+        raise RuntimeError(f"{path}: HTTP {exc.code}") from exc
 
 
-def load_github() -> dict:
-    repo = gh_get(f"repos/{REPO}")
+# Star history lives in data/stars-monthly.json as {"YYYY-MM": stars at the end of that month}.
+# The dated stargazers endpoint rejects the workflow's token (403), so the daily job only
+# overwrites the current month with today's count and commits the file. A month in which the
+# job never ran is drawn flat (shortcut: repair it with --rebuild-stars from a user token).
+STARS_CACHE = ROOT / "data" / "stars-monthly.json"
+
+
+def next_month(key: str) -> str:
+    y, m = int(key[:4]), int(key[5:])
+    return f"{y + 1}-01" if m == 12 else f"{y}-{m + 1:02d}"
+
+
+def month_label(key: str) -> str:
+    y, m = int(key[:4]), int(key[5:])
+    return dt.date(y, m, 1).strftime("%b") + (f" {y}" if m == 1 else "")
+
+
+def update_star_cache(stars_now: int, today: dt.date) -> dict[str, int]:
+    cache = json.loads(STARS_CACHE.read_text())
+    cur = today.strftime("%Y-%m")
+    key = max(cache)
+    while key < cur:                                          # carry the last value over skipped months
+        nxt = next_month(key)
+        cache.setdefault(nxt, cache[key])
+        key = nxt
+    cache[cur] = stars_now
+    STARS_CACHE.write_text(json.dumps(dict(sorted(cache.items())), indent=1) + "\n")
+    return dict(sorted(cache.items()))
+
+
+def rebuild_star_cache() -> None:
+    """Rebuild the whole history from the dated stargazers endpoint (needs a user token)."""
     stamps, page = [], 1
     while True:                                               # 100 stargazers per page
         chunk = gh_get(f"repos/{REPO}/stargazers?per_page=100&page={page}", "application/vnd.github.star+json")
@@ -262,17 +296,25 @@ def load_github() -> dict:
         if len(chunk) < 100:
             break
         page += 1
-    first, last = min(stamps), max(stamps)
-    months, cum, y, m = [], 0, int(first[:4]), int(first[5:])
-    while f"{y:04d}-{m:02d}" <= last:
-        cum += stamps.count(f"{y:04d}-{m:02d}")
-        months.append((dt.date(y, m, 1).strftime("%b") + (f" {y}" if m == 1 else ""), cum))
-        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+    cache, key, cum = {}, min(stamps), 0
+    while key <= max(stamps):
+        cum += stamps.count(key)
+        cache[key] = cum
+        key = next_month(key)
+    STARS_CACHE.parent.mkdir(exist_ok=True)
+    STARS_CACHE.write_text(json.dumps(cache, indent=1) + "\n")
+
+
+def load_github() -> dict:
+    repo = gh_get(f"repos/{REPO}")
     today = dt.date.today()
+    cache = update_star_cache(repo["stargazers_count"], today)
+    first = min(cache)
     rels = [r for r in gh_get(f"repos/{REPO}/releases?per_page=30") if not r["draft"] and not r["prerelease"]]
     rels.sort(key=lambda r: r["published_at"], reverse=True)
     return dict(stars=repo["stargazers_count"], forks=repo["forks_count"],
-                license=(repo.get("license") or {}).get("spdx_id") or "n/a", months=months,
+                license=(repo.get("license") or {}).get("spdx_id") or "n/a",
+                months=[(month_label(k), v) for k, v in cache.items()],
                 span=f"{dt.date(int(first[:4]), int(first[5:]), 1).strftime('%b %Y')} to {today.day} {today.strftime('%b %Y')}",
                 releases=[(r["tag_name"], fmt_date(r["published_at"])) for r in rels[:6]])
 
@@ -300,7 +342,11 @@ def write(name: str, make) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--audit-json", help="use a saved audit instead of running one")
+    ap.add_argument("--rebuild-stars", action="store_true", help="rebuild data/stars-monthly.json from the API, then exit")
     args = ap.parse_args()
+    if args.rebuild_stars:
+        rebuild_star_cache()
+        return 0
     ASSETS.mkdir(exist_ok=True)
     write("hero", hero)
     try:
